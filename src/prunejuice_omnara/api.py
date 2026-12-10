@@ -1,0 +1,228 @@
+"""Minimal Omnara Memory store client: bounded retries, no redirects, token never surfaced."""
+
+from __future__ import annotations
+
+import hashlib
+import ipaddress
+import re
+import time
+from email.utils import parsedate_to_datetime
+from urllib.parse import urlsplit
+
+import httpx
+
+from . import __version__
+
+DEFAULT_BASE = "https://api.omnara.com/v1"
+ATTEMPTS = 4
+MAX_DELAY = 60.0
+PAGE = 100
+STORE_ID_RE = re.compile(r"mst_[A-Za-z0-9_-]+")
+
+
+class ApiError(Exception):
+    """An API or transport failure. `code` is the API's stable error code."""
+
+    def __init__(self, message: str, *, status: int = 0, code: str = "", current_digest: str | None = None):
+        super().__init__(message)
+        self.status, self.code, self.current_digest = status, code, current_digest
+        self.retried = False  # set when this answers a re-sent request
+
+
+def digest(data: bytes) -> str:
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def check_base(base: str) -> str:
+    """Return the base URL without a trailing slash; ValueError unless https or loopback http."""
+    parts = urlsplit(base)
+    host = parts.hostname or ""
+    secure = parts.scheme == "https" or (parts.scheme == "http" and is_loopback(host))
+    if not host or not secure or parts.username or parts.password or parts.query or parts.fragment:
+        raise ValueError("OMNARA_API must be a plain https URL (http is allowed for loopback only)")
+    return base.rstrip("/")
+
+
+def _retry_after(response: httpx.Response) -> float | None:
+    value = response.headers.get("Retry-After", "").strip()
+    if not value:
+        return None
+    if value.isdigit():
+        return float(value)
+    try:
+        return max(0.0, parsedate_to_datetime(value).timestamp() - time.time())
+    except (TypeError, ValueError):
+        return None
+
+
+class Client:
+    def __init__(self, base: str, token: str, org: str, project: str, *, transport=None, sleep=time.sleep):
+        base = check_base(base)
+        self._token = token
+        self._sleep = sleep
+        self._root = f"{base}/orgs/{org}/projects/{project}/memory-stores"
+        self._http = httpx.Client(
+            headers={"Authorization": f"Bearer {token}", "User-Agent": f"prunejuice-omnara/{__version__}"},
+            follow_redirects=False,
+            timeout=30.0,
+            transport=transport,
+            # An environment proxy must never carry a plain-http loopback request (and its token) away.
+            trust_env=not is_loopback(urlsplit(base).hostname or ""),
+        )
+
+    def close(self) -> None:
+        self._http.close()
+
+    def _send(self, method: str, url: str, **kwargs) -> tuple[httpx.Response, bool]:
+        """Send with retries on 424, 429, 5xx and transport errors. Returns (2xx response, retried)."""
+        for attempt in range(ATTEMPTS):
+            last = attempt == ATTEMPTS - 1
+            delay = 0.5 * 2**attempt
+            try:
+                response = self._http.request(method, url, **kwargs)
+            except httpx.TransportError as exc:
+                if last:
+                    raise ApiError(f"{method} failed: {type(exc).__name__}", code="transport") from None
+            else:
+                status = response.status_code
+                if 200 <= status < 300:
+                    return response, attempt > 0
+                if last or not (status in (424, 429) or status >= 500):
+                    error = self._error(method, response)
+                    error.retried = attempt > 0
+                    raise error
+                after = _retry_after(response)
+                if after is not None:
+                    delay = max(delay, after)
+            self._sleep(min(delay, MAX_DELAY))
+        raise AssertionError("unreachable")
+
+    def _error(self, method: str, response: httpx.Response) -> ApiError:
+        status = response.status_code
+        if 300 <= status < 400:
+            return ApiError(f"{method} answered a redirect ({status}); not followed", status=status)
+        try:
+            body = response.json()
+            code, message = str(body.get("code", "")), str(body.get("error", ""))
+            current = body.get("current_digest")
+        except (ValueError, AttributeError):
+            code, message, current = "", "non-JSON error body", None
+        message = message.replace(self._token, "[token]")[:300]
+        return ApiError(
+            f"{method} failed: HTTP {status} {code}: {message}",
+            status=status,
+            code=code,
+            current_digest=current if isinstance(current, str) else None,
+        )
+
+    def _json(self, response: httpx.Response):
+        try:
+            return response.json()
+        except ValueError:
+            raise ApiError("API returned a non-JSON response", status=response.status_code) from None
+
+    def _pages(self, url: str, params: dict):
+        cursor, seen = None, set()
+        while True:
+            query = {**params, "limit": PAGE, **({"cursor": cursor} if cursor else {})}
+            body = self._json(self._send("GET", url, params=query)[0])
+            if not isinstance(body, dict) or not isinstance(body.get("data"), list):
+                raise ApiError("unexpected list response")
+            yield from body["data"]
+            cursor = body.get("next_cursor")
+            if not cursor:
+                return
+            if cursor in seen:
+                raise ApiError("pagination cursor repeated")
+            seen.add(cursor)
+
+    def find_store(self, name: str) -> dict | None:
+        for store in self._pages(self._root, {"name": name}):
+            if store.get("name") == name:
+                if not STORE_ID_RE.fullmatch(str(store.get("id", ""))):
+                    raise ApiError("API returned a malformed store id")
+                return store
+        return None
+
+    def create_store(self, name: str, description: str) -> dict:
+        body = {"name": name, "description": description, "agent_access": "read"}
+        try:
+            store = self._json(self._send("POST", self._root, json=body)[0])
+        except ApiError as exc:
+            if not (exc.retried and exc.status == 409):
+                raise
+            # An earlier attempt may have landed, or someone else took the name: do not guess.
+            raise ApiError(
+                f"a store named {name!r} now exists; nothing was uploaded. Run again to review it",
+                status=exc.status,
+                code=exc.code,
+            ) from None
+        if not isinstance(store, dict) or not STORE_ID_RE.fullmatch(str(store.get("id", ""))):
+            raise ApiError("could not create the memory store")
+        return store
+
+    def list_files(self, store_id: str) -> set[str]:
+        """Every file path in the store, walking directories (the API lists one level at a time)."""
+        url = f"{self._root}/{store_id}/files"
+        files: set[str] = set()
+        pending, visited = [""], {""}
+        while pending:
+            directory = pending.pop()
+            for entry in self._pages(url, {"path": directory} if directory else {}):
+                path = entry["path"]
+                if entry["type"] != "directory":
+                    files.add(path)
+                elif path not in visited:
+                    visited.add(path)
+                    pending.append(path)
+        return files
+
+    def get_digest(self, store_id: str, path: str) -> str | None:
+        """Digest of a remote file, or None if it does not exist."""
+        try:
+            response, _ = self._send("GET", f"{self._root}/{store_id}/file", params={"path": path})
+        except ApiError as exc:
+            if exc.status == 404 and exc.code in ("path_not_found", "not_found"):
+                return None
+            raise
+        return response.headers.get("X-Omnara-File-Digest") or digest(response.content)
+
+    def put(self, store_id: str, path: str, data: bytes, expected: str | None) -> str | None:
+        """Upload and return the confirmed digest, or None if the remote has these bytes unconfirmed."""
+        new = digest(data)
+        params = {"path": path, **({"expected_digest": expected} if expected else {})}
+        try:
+            response, _ = self._send(
+                "PUT",
+                f"{self._root}/{store_id}/file",
+                params=params,
+                content=data,
+                headers={"Content-Type": "application/octet-stream"},
+            )
+        except ApiError as exc:
+            if exc.retried and exc.status == 409 and exc.current_digest == new:
+                return None  # an earlier attempt or another writer: we cannot tell which
+            raise
+        if response.status_code != 200:
+            raise ApiError(f"upload not confirmed: HTTP {response.status_code}", status=response.status_code)
+        body = self._json(response)
+        if not isinstance(body, dict) or body.get("path") != path or body.get("digest") != new:
+            raise ApiError("upload not confirmed: the API named a different path or digest")
+        return new
+
+    def delete(self, store_id: str, path: str, expected: str) -> None:
+        params = {"path": path, "expected_digest": expected}
+        try:
+            self._send("DELETE", f"{self._root}/{store_id}/file", params=params)
+        except ApiError as exc:
+            if not (exc.retried and exc.status == 404):
+                raise

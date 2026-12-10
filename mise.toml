@@ -1,0 +1,9 @@
+[tools]
+python = "3.13"
+uv = "latest"
+
+[tasks.test]
+run = "uv run pytest -q"
+
+[tasks.lint]
+run = "uv run ruff check && uv run ruff format --check"
