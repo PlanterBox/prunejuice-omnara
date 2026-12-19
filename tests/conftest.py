@@ -7,7 +7,10 @@ import subprocess
 import httpx
 import pytest
 
-from prunejuice_omnara import cli
+import prunejuice_omnara
+from prunejuice.cli import main
+from prunejuice.testing.plugins import FakeEP, install
+from prunejuice_omnara import commands, sync
 
 # IDs follow the spec patterns: ^(org|proj|mst)_[a-z2-7]{26}$
 ORG, PROJ, STORE = "org_" + "a" * 26, "proj_" + "b" * 26, "team-wiki"
@@ -193,12 +196,15 @@ class FakeStore:
 class Env:
     def __init__(self, tmp_path, capsys):
         self.tmp = tmp_path
+        self.catalog = tmp_path / "catalog.toml"
+        self.has_wiki = True
+        self.extra_wikis: dict[str, str] = {}  # name -> path
+        self.project_properties: dict | None = None  # properties of project `pa` (None: no project)
         self.capsys = capsys
         self.wiki = tmp_path / "wiki"
         self.fake = FakeStore()
         self.sleeps: list[float] = []
         self.properties = {"omnara.org": ORG, "omnara.project": PROJ, "omnara.store": STORE}
-        self.prj_answer = None
         self.lint_answer = (0, {"ok": True, "errors": 0, "findings": []})
         self.lint_hook = None
         self.tool_calls: list[list[str]] = []
@@ -217,31 +223,58 @@ class Env:
         target.write_text(text)
 
     def run_tool(self, argv):
+        """Fake `wiki lint`: the only external tool the plugin runs."""
         self.tool_calls.append(argv)
-        if argv[0] == "prj":
-            code, body = self.prj_answer or (
-                0,
-                {"ok": True, "team": "acme", "wiki": str(self.wiki), "properties": self.properties},
-            )
-        else:
-            assert argv[1:] == ["lint", "--wiki", str(self.wiki), "--json", "--min-severity", "error"]
-            if self.lint_hook:
-                self.lint_hook()
-            code, body = self.lint_answer
+        assert argv[0] == "wiki"
+        assert argv[1:] == ["lint", "--wiki", str(self.wiki), "--json", "--min-severity", "error"]
+        if self.lint_hook:
+            self.lint_hook()
+        code, body = self.lint_answer
         return subprocess.CompletedProcess(
             argv, code, body if isinstance(body, str) else json.dumps(body), ""
         )
 
-    def run(self, *args):
-        code = cli.main(list(args), transport=httpx.MockTransport(self.fake), sleep=self.sleeps.append)
+    def write_catalog(self):
+        def toml(value):
+            return json.dumps(value)  # JSON strings and string lists are valid TOML
+
+        props = "".join(f"{k} = {toml(v)}\n" for k, v in self.properties.items())
+        wikis = ""
+        if self.has_wiki:
+            wikis += f'[teams.acme.wikis.main]\npath = "{self.wiki}"\ndefault = true\n'
+        for name, path in self.extra_wikis.items():
+            wikis += f'[teams.acme.wikis.{name}]\npath = "{path}"\n'
+        project = ""
+        if self.project_properties is not None:
+            pprops = "".join(f"{k} = {toml(v)}\n" for k, v in self.project_properties.items())
+            project = (
+                f'[projects.pa]\nteam = "acme"\nname = "PA"\nrepo = "{self.tmp}/repo-pa"\n'
+                f'kind = "worktree"\nownership = "own"\nwikis = ["main"]\n[projects.pa.properties]\n{pprops}'
+            )
+        self.catalog.write_text(
+            f'schema_version = 1\n[teams.acme]\nname = "Acme"\nhomes = ["{self.tmp}/home-acme"]\n'
+            f'plugins = ["omnara"]\n{wikis}[teams.acme.properties]\n{props}{project}'
+        )
+
+    def prj(self, *args, scope=("--team", "acme")):
+        """`prj omnara <args>` end to end through prunejuice's plugin machinery."""
+        self.write_catalog()
+        self.capsys.readouterr()
+        code = main(["--catalog", str(self.catalog), "omnara", *args[:1], *scope, *args[1:]])
         captured = self.capsys.readouterr()
-        out = captured.out + captured.err
-        assert TOKEN not in out
+        return code, captured.out, captured.err
+
+    def run(self, *args, scope=("--team", "acme")):
+        code, out, err = self.prj("sync", *args, scope=scope)
+        text = out + err
+        assert TOKEN not in text
         assert not self.fake.violations, self.fake.violations
-        return code, out
+        return code, text
 
     def run_json(self, *args):
-        code, out = self.run(*args, "--json")
+        code, out, err = self.prj("sync", *args, "--json")
+        assert TOKEN not in out + err
+        assert not self.fake.violations, self.fake.violations
         return code, json.loads(out)
 
     def actions(self, *args):
@@ -264,7 +297,10 @@ def env(tmp_path, capsys, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setenv("OMNARA_TOKEN", TOKEN)
     monkeypatch.delenv("OMNARA_API", raising=False)
+    install(monkeypatch, FakeEP("omnara", prunejuice_omnara))
     instance = Env(tmp_path, capsys)
-    monkeypatch.setattr(cli, "run_tool", instance.run_tool)
+    monkeypatch.setattr(sync, "run_tool", instance.run_tool)
+    monkeypatch.setattr(commands, "TRANSPORT", httpx.MockTransport(instance.fake))
+    monkeypatch.setattr(commands, "SLEEP", instance.sleeps.append)
     yield instance
     assert not instance.fake.violations, instance.fake.violations
