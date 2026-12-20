@@ -1,20 +1,21 @@
-"""omnara-wiki-sync: mirror a project wiki one way into an Omnara Memory store (dry run by default)."""
+"""The sync engine behind `prj omnara sync`: mirror a project wiki one way into an Omnara Memory store.
+
+Pure engine: no argument parsing and no printing (see commands.py). Dry run unless `write` is set."""
 
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import re
 import subprocess
-import sys
 import tempfile
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import __version__
-from .api import DEFAULT_BASE, ApiError, Client, check_base, digest
+from .api import DEFAULT_BASE, DIGEST_RE, STORE_ID_RE, ApiError, Client, check_base, digest, load_token
+from .errors import Failure
+from .grammar import DEST_ATTR, DESTINATION
 
 # Mirrors project-wiki's layout. SKIP_DIRS matters for safety: `wiki lint` never reads inside them.
 SPECIAL = ("SCHEMA.md", "index.md", "log.md")
@@ -25,21 +26,6 @@ MAX_BYTES = 10 * 1024 * 1024
 MAX_PATH = 1024
 TOOL_TIMEOUT = 60
 CONFLICT_CODES = ("file_content_conflict", "expected_digest_required", "not_a_file", "conflict")
-
-DESTINATION = {
-    # name: (property, pattern, placeholder)
-    "org": ("omnara.org", r"org_[a-z0-9]+", "org_..."),
-    "project": ("omnara.project", r"proj_[a-z0-9]+", "proj_..."),
-    "store": ("omnara.store", r"(?=.{1,64}\Z)[a-z0-9]+(?:-[a-z0-9]+)*", "<store-name>"),
-}
-
-
-class Failure(Exception):
-    """Stop with a message. Exit 2 = refused or bad usage, 3 = API, auth or tooling failure."""
-
-    def __init__(self, message: str, code: int = 2):
-        super().__init__(message)
-        self.code = code
 
 
 @dataclass
@@ -73,36 +59,30 @@ def run_tool(argv: list[str]) -> subprocess.CompletedProcess:
     return subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=TOOL_TIMEOUT)
 
 
-def prj_which(path: str) -> dict | None:
-    """The prj context for a path, or None when no catalog project contains it."""
-    try:
-        proc = run_tool(["prj", "which", path, "--json"])
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise Failure(f"could not run `prj which`: {type(exc).__name__}", 3) from None
-    try:
-        data = json.loads(proc.stdout)
-    except ValueError:
-        data = None
-    if isinstance(data, dict):
-        if proc.returncode == 0 and data.get("ok") is True:
-            return data
-        if proc.returncode == 1 and str(data.get("error", "")).startswith("no catalog project contains"):
-            return None
-    raise Failure(f"`prj which` failed (exit {proc.returncode}): {proc.stderr.strip()[:300]}", 3)
-
-
-def resolve_wiki(args, context: dict | None) -> Path:
-    raw = args.wiki
+def resolve_wiki(ns, ctx) -> Path:
+    """The wiki to mirror: --wiki, else the single wiki the prj scope (team or project) can see."""
+    raw = ns.wiki
     if raw is None:
-        if context is None:
-            raise Failure(f"no prj project contains {args.path}; pass --path or --wiki")
-        raw = context.get("wiki")
-        if not (isinstance(raw, str) and os.path.isabs(raw)):
-            raise Failure(f"prj reports no wiki for {args.path}; pass --wiki DIR")
+        if not ctx.wikis:
+            raise Failure(
+                f"prj reports no wiki for {_scope_name(ctx)}; "
+                "pass --wiki DIR with --org, --omnara-project and --store"
+            )
+        if len(ctx.wikis) > 1:
+            names = ", ".join(w.name for w in ctx.wikis)
+            raise Failure(
+                f"{_scope_name(ctx)} has several wikis ({names}); scope to a project that has one "
+                "(--project) or pass --wiki DIR with --org, --omnara-project and --store"
+            )
+        raw = ctx.wikis[0].path
     root = Path(raw).expanduser().resolve()
     if not (root.is_dir() and (root / "SCHEMA.md").is_file()):
         raise Failure(f"not a project wiki (no SCHEMA.md): {root}")
     return root
+
+
+def _scope_name(ctx) -> str:
+    return f"project {ctx.project}" if ctx.project else f"team {ctx.team}"
 
 
 def scan_wiki(root: Path, include_raw: bool) -> tuple[dict[str, bytes], list[str]]:
@@ -176,47 +156,42 @@ def lint_gate(root: Path) -> dict:
 # ---------- destination and credentials ----------
 
 
-def resolve_destination(args, context: dict | None, root: Path) -> dict:
-    properties = (context or {}).get("properties") or {}
-    if args.wiki is not None and any(getattr(args, name) is None for name in DESTINATION):
-        reported = (context or {}).get("wiki")
-        if not (isinstance(reported, str) and os.path.isabs(reported) and Path(reported).resolve() == root):
+def default_wiki(ctx) -> Path | None:
+    """The one wiki prj reports for this scope, resolved, or None (none or several)."""
+    if len(ctx.wikis) != 1:
+        return None
+    return Path(ctx.wikis[0].path).resolve()
+
+
+def explicit_destination(ns) -> bool:
+    return ns.wiki is not None and all(getattr(ns, DEST_ATTR[n]) is not None for n in DESTINATION)
+
+
+def resolve_destination(ns, ctx, root: Path) -> dict:
+    """org/project/store from flags, else from prj properties. A --wiki that is not the wiki prj reports
+    never inherits the properties: it needs all three flags."""
+    if ns.wiki is not None and any(getattr(ns, DEST_ATTR[n]) is None for n in DESTINATION):
+        reported = default_wiki(ctx)
+        if reported != root:
             raise Failure(
-                f"--wiki {root} is not the wiki prj reports for --path ({reported or 'none'}), so its "
-                "omnara.* properties are not used; pass --org, --project and --store"
+                f"--wiki {root} is not the wiki prj reports for {_scope_name(ctx)} "
+                f"({reported or 'none'}), so its omnara.* properties are not used; "
+                "pass --org, --omnara-project and --store"
             )
-    team = (context or {}).get("team") or "<team>"
     found, missing = {}, []
-    for name, (key, pattern, placeholder) in DESTINATION.items():
-        value = getattr(args, name)
+    for name, (key, pattern, placeholder, flag) in DESTINATION.items():
+        value = getattr(ns, DEST_ATTR[name])
         if value is None:
-            value = properties.get(key)
+            value = ctx.properties.get(key)
         if not value:
-            missing.append(f"  prj prop set {key} {placeholder} --team {team}")
+            missing.append(f"  prj prop set {key} {placeholder} --team {ctx.team}")
         elif not (isinstance(value, str) and re.fullmatch(pattern, value)):
-            raise Failure(f"invalid {name} (--{name} or property {key}): expected {placeholder}")
+            raise Failure(f"invalid {name} ({flag} or property {key}): expected {placeholder}")
         else:
             found[name] = value
     if missing:
         raise Failure("no Omnara destination. Set it with:\n" + "\n".join(missing))
     return found
-
-
-def load_token() -> str:
-    token = os.environ.get("OMNARA_TOKEN")
-    if not token:
-        config = Path.home() / ".config" / "omnara" / "config.json"
-        try:
-            # Only `token`: the org_id/project_id in this file must never pick a destination.
-            token = json.loads(config.read_text(encoding="utf-8"))["token"]
-        except (OSError, ValueError, KeyError, TypeError):
-            token = None
-    token = token.strip() if isinstance(token, str) else ""
-    if not token:
-        raise Failure("no Omnara token: set OMNARA_TOKEN or add `token` to ~/.config/omnara/config.json", 3)
-    if not re.fullmatch(r"[!-~]+", token):  # an illegal header value would be quoted in an exception
-        raise Failure("the Omnara token contains characters that are not allowed in a header", 3)
-    return token
 
 
 # ---------- manifest ----------
@@ -238,6 +213,28 @@ def check_state_writable() -> None:
         raise Failure(f"state directory is not writable: {state_dir()}: {exc.strerror}", 3) from None
 
 
+def read_manifest(path: Path, store_id: str) -> tuple[str, dict[str, str]] | None:
+    """(wiki_root, files) of the manifest at `path`, None if there is none; Failure if it is malformed."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        recorded, files = data["wiki_root"], data["files"]
+        if (
+            data["store_id"] != store_id
+            or not STORE_ID_RE.fullmatch(store_id)
+            or not isinstance(recorded, str)
+            or not isinstance(files, dict)
+            or not all(
+                isinstance(k, str) and isinstance(v, str) and DIGEST_RE.fullmatch(v) for k, v in files.items()
+            )
+        ):
+            raise ValueError
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError):
+        raise Failure(f"unreadable manifest: {path}") from None
+    return recorded, files
+
+
 class Manifest:
     """Per store: path -> digest of an upload the API confirmed to us. Saved atomically after each change.
 
@@ -249,21 +246,15 @@ class Manifest:
         self.path = state_dir() / f"{store_id}.json"
         self.store_id, self.wiki_root = store_id, str(wiki_root)
         self.files: dict[str, str] = {}
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-            recorded, files = data["wiki_root"], data["files"]
-            if data["store_id"] != store_id or not isinstance(files, dict):
-                raise ValueError
-        except FileNotFoundError:
+        loaded = read_manifest(self.path, store_id)
+        if loaded is None:
             return
-        except (OSError, ValueError, KeyError, TypeError):
-            raise Failure(f"unreadable manifest: {self.path}") from None
+        recorded, self.files = loaded
         if recorded != self.wiki_root:
             raise Failure(
                 f"store {store_id} was synced from {recorded}, not {self.wiki_root}; "
                 f"refusing (manifest: {self.path})"
             )
-        self.files = files
 
     def set(self, path: str, value: str | None) -> None:
         if self.files.get(path) == value:
@@ -378,30 +369,29 @@ def exit_code(report: Report) -> int:
     return 1 if would_create_store or any(i.action in pending for i in report.items) else 0
 
 
-def sync(args, report: Report, *, transport=None, sleep=None) -> None:
-    explicit = args.wiki is not None and all(getattr(args, n) is not None for n in DESTINATION)
-    context = None if explicit else prj_which(args.path)
-    root = resolve_wiki(args, context)
+def execute(ns, ctx, report: Report, *, transport=None, sleep=None) -> None:
+    """Run one sync for the prj scope `ctx`, filling `report` as it goes."""
+    root = resolve_wiki(ns, ctx)
     report.source = str(root)
-    destination = resolve_destination(args, context, root)
+    destination = resolve_destination(ns, ctx, root)
     try:
         base = check_base(os.environ.get("OMNARA_API") or DEFAULT_BASE)
     except ValueError as exc:
         raise Failure(str(exc)) from None
     report.destination = {"api": base, **destination}
 
-    local, outside = scan_wiki(root, args.include_raw)
+    local, outside = scan_wiki(root, ns.include_raw)
     if outside:
         report.warnings.append("not mirrored (outside the content folders): " + ", ".join(outside))
-    if args.prune and not any(p.split("/")[0] in PAGE_DIRS for p in local):
+    if ns.prune and not any(p.split("/")[0] in PAGE_DIRS for p in local):
         raise Failure("--prune refused: no local pages were found")
 
     report.gate = lint_gate(root)
-    if args.write:
+    if ns.write:
         if not report.gate["ok"]:
             raise Failure(f"write refused by the wiki lint gate: {report.gate['error']}", report.gate["exit"])
         # Upload only bytes the gate saw: anything edited while it ran refuses the run.
-        if scan_wiki(root, args.include_raw)[0] != local:
+        if scan_wiki(root, ns.include_raw)[0] != local:
             raise Failure("the wiki changed while it was being checked; run again")
         check_state_writable()
 
@@ -410,10 +400,10 @@ def sync(args, report: Report, *, transport=None, sleep=None) -> None:
     try:
         store = client.find_store(destination["store"])
         if store is None:
-            if not args.create_store:
+            if not ns.create_store:
                 raise Failure(f"memory store {destination['store']!r} does not exist; pass --create-store")
-            if args.write:
-                description = "Read-only mirror of a project wiki (omnara-wiki-sync)."
+            if ns.write:
+                description = "Read-only mirror of a project wiki (prj omnara sync)."
                 store = client.create_store(destination["store"], description)
                 report.destination["store_status"] = "created"
             else:
@@ -431,11 +421,11 @@ def sync(args, report: Report, *, transport=None, sleep=None) -> None:
             remote_files,
             manifest.files if manifest else {},
             lambda path: client.get_digest(store["id"], path),
-            force=args.force,
-            prune=args.prune,
-            include_raw=args.include_raw,
+            force=ns.force,
+            prune=ns.prune,
+            include_raw=ns.include_raw,
         )
-        if args.write:
+        if ns.write:
             apply_plan(client, store["id"], report.items, local, manifest)
     finally:
         client.close()
@@ -445,6 +435,7 @@ def sync(args, report: Report, *, transport=None, sleep=None) -> None:
 
 
 def render(report: Report, as_json: bool) -> str:
+    """stdout text or JSON. In text mode the error is not part of it: commands.py sends it to stderr."""
     counts = Counter(item.action for item in report.items)
     if as_json:
         return json.dumps(
@@ -492,58 +483,4 @@ def render(report: Report, as_json: bool) -> str:
         parts.append(f"{len(report.unmanaged)} unmanaged")
         mode = "applied" if report.write else "dry run"
         lines.append(f"summary ({mode}): " + ", ".join(parts))
-    if report.error:
-        lines.append(f"error: {report.error}")
     return "\n".join(lines)
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="omnara-wiki-sync",
-        description="Mirror a project wiki one way into an Omnara Memory store. Dry run unless --write.",
-        allow_abbrev=False,
-    )
-    parser.add_argument(
-        "--path", default=".", help="resolve the wiki and destination with prj (default: cwd)"
-    )
-    parser.add_argument("--wiki", metavar="DIR", help="use this wiki directory")
-    parser.add_argument("--org", help="Omnara organization id (property omnara.org)")
-    parser.add_argument("--project", help="Omnara project id (property omnara.project)")
-    parser.add_argument("--store", help="memory store name (property omnara.store)")
-    parser.add_argument(
-        "--create-store", action="store_true", help="create a missing store, agent access read"
-    )
-    parser.add_argument("--include-raw", action="store_true", help="also mirror raw/")
-    parser.add_argument("--write", action="store_true", help="apply the plan")
-    parser.add_argument(
-        "--force",
-        action="store_true",
-        help="take over: overwrite files that were changed remotely or not uploaded by us (also identical "
-        "ones), which makes them ours and so prunable; use this to recover from a lost manifest",
-    )
-    parser.add_argument("--prune", action="store_true", help="delete files we uploaded that are gone locally")
-    parser.add_argument("--json", action="store_true", help="print one JSON object")
-    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    return parser
-
-
-def main(argv: list[str] | None = None, *, transport=None, sleep=None) -> int:
-    args = build_parser().parse_args(argv)
-    report = Report(write=args.write)
-    try:
-        sync(args, report, transport=transport, sleep=sleep)
-        report.exit = exit_code(report)
-    except Failure as exc:
-        report.error, report.exit = str(exc), exc.code
-    except ApiError as exc:
-        report.error, report.exit = str(exc), 3
-    except KeyboardInterrupt:
-        report.error, report.exit = "interrupted; completed operations are recorded", 3
-    except Exception as exc:  # the type only: a message could carry request details
-        report.error, report.exit = f"unexpected {type(exc).__name__}", 3
-    print(render(report, args.json))
-    return report.exit
-
-
-if __name__ == "__main__":
-    sys.exit(main())

@@ -2,22 +2,28 @@
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import ipaddress
+import json
+import os
 import re
 import time
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
 
 from . import __version__
+from .errors import Failure
 
 DEFAULT_BASE = "https://api.omnara.com/v1"
 ATTEMPTS = 4
 MAX_DELAY = 60.0
 PAGE = 100
 STORE_ID_RE = re.compile(r"mst_[A-Za-z0-9_-]+")
+DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 
 
 class ApiError(Exception):
@@ -116,12 +122,16 @@ class Client:
             current = body.get("current_digest")
         except (ValueError, AttributeError):
             code, message, current = "", "non-JSON error body", None
+        # redact everything the server controls that reaches output, not only the message
+        code = code.replace(self._token, "[token]")[:100]
         message = message.replace(self._token, "[token]")[:300]
+        if not (isinstance(current, str) and DIGEST_RE.fullmatch(current)):
+            current = None
         return ApiError(
             f"{method} failed: HTTP {status} {code}: {message}",
             status=status,
             code=code,
-            current_digest=current if isinstance(current, str) else None,
+            current_digest=current,
         )
 
     def _json(self, response: httpx.Response):
@@ -148,8 +158,7 @@ class Client:
     def find_store(self, name: str) -> dict | None:
         for store in self._pages(self._root, {"name": name}):
             if store.get("name") == name:
-                if not STORE_ID_RE.fullmatch(str(store.get("id", ""))):
-                    raise ApiError("API returned a malformed store id")
+                self._check_store_id(store)
                 return store
         return None
 
@@ -166,9 +175,17 @@ class Client:
                 status=exc.status,
                 code=exc.code,
             ) from None
-        if not isinstance(store, dict) or not STORE_ID_RE.fullmatch(str(store.get("id", ""))):
+        if not isinstance(store, dict):
             raise ApiError("could not create the memory store")
+        self._check_store_id(store)
         return store
+
+    def _check_store_id(self, store: dict) -> None:
+        """A server-chosen id ends up in URLs, output and the manifest: it must be well formed and never
+        carry the token."""
+        store_id = str(store.get("id", ""))
+        if not STORE_ID_RE.fullmatch(store_id) or (self._token and self._token in store_id):
+            raise ApiError("API returned a malformed store id")
 
     def list_files(self, store_id: str) -> set[str]:
         """Every file path in the store, walking directories (the API lists one level at a time)."""
@@ -226,3 +243,68 @@ class Client:
         except ApiError as exc:
             if not (exc.retried and exc.status == 404):
                 raise
+
+
+# ---------- credentials ----------
+
+
+def config_path() -> Path:
+    return Path.home() / ".config" / "omnara" / "config.json"
+
+
+MIN_TOKEN = 20  # shorter is refused as malformed: redacting a short string would corrupt the output
+
+# (token, source) read once per invocation (see `snapshot_token`); None outside one
+_SNAPSHOT: contextvars.ContextVar[tuple[str, str] | None] = contextvars.ContextVar(
+    "omnara_token", default=None
+)
+
+
+def _read_token() -> tuple[str, str]:
+    """(token as configured, source), unvalidated; ("", source) when there is none."""
+    token, source = os.environ.get("OMNARA_TOKEN"), "OMNARA_TOKEN"
+    if not token:
+        source = str(config_path())
+        try:
+            token = json.loads(config_path().read_text(encoding="utf-8"))["token"]
+        except (OSError, ValueError, KeyError, TypeError):
+            token = None
+    return (token.strip() if isinstance(token, str) else ""), source
+
+
+def snapshot_token() -> contextvars.Token:
+    """Read the token once and pin it: from here the client's auth and the output redaction use the same
+    value, even if the config file changes mid-run. Reset the returned token with `_SNAPSHOT.reset`."""
+    return _SNAPSHOT.set(_read_token())
+
+
+def release_token(pinned: contextvars.Token) -> None:
+    _SNAPSHOT.reset(pinned)
+
+
+def _current() -> tuple[str, str]:
+    return _SNAPSHOT.get() or _read_token()
+
+
+def raw_token() -> str:
+    """The token as pinned or configured, or "" (no validation): for redaction."""
+    return _current()[0]
+
+
+def find_token() -> tuple[str, str]:
+    """(token, where it came from: "OMNARA_TOKEN" or the config file path). Never printed by callers.
+
+    Only `token` is read from the config file: its org_id/project_id must never pick a destination.
+    """
+    token, source = _current()
+    if not token:
+        raise Failure("no Omnara token: set OMNARA_TOKEN or add `token` to ~/.config/omnara/config.json", 3)
+    if not re.fullmatch(r"[!-~]+", token):  # an illegal header value would be quoted in an exception
+        raise Failure("the Omnara token contains characters that are not allowed in a header", 3)
+    if len(token) < MIN_TOKEN:
+        raise Failure(f"the Omnara token is malformed (shorter than {MIN_TOKEN} characters)", 3)
+    return token, source
+
+
+def load_token() -> str:
+    return find_token()[0]
