@@ -2,10 +2,11 @@
 
 import json
 
+import httpx
 import pytest
 
 import prunejuice_omnara
-from conftest import ORG, PROJ, STORE, TOKEN
+from conftest import ORG, ORG_NAME, PROJ, PROJ_NAME, STORE, TOKEN
 from prunejuice.cli import main
 from prunejuice.plugins.api import PluginContext
 from prunejuice.plugins.testing import assert_static
@@ -125,22 +126,146 @@ def test_old_path_flag_is_gone(env):
     assert exc.value.code == 2
 
 
-def test_status_is_offline_and_never_prints_the_token(env):
+def test_status_shows_the_org_and_project_names_and_never_prints_the_token(env):
     code, out, err = env.prj("status")
     assert code == 0, out + err
     assert TOKEN not in out + err
-    assert f"org {ORG}  project {PROJ}  store {STORE}" in out
+    assert f"org {ORG_NAME} ({ORG})  project {PROJ_NAME} ({PROJ})  store {STORE}" in out
     assert "found in OMNARA_TOKEN" in out
     assert "manifest:    none" in out
-    assert env.fake.requests == []
+    assert "warning" not in out
+    # two reads, nothing else
+    assert [(r.method, r.url.path) for r in env.fake.requests] == [
+        ("GET", "/v1/orgs"),
+        ("GET", f"/v1/orgs/{ORG}/projects/{PROJ}"),
+    ]
 
     code, out, _ = env.prj("status", "--json")
     data = json.loads(out)
     assert code == 0
     assert data["destination"] == {"org": ORG, "project": PROJ, "store": STORE}
+    assert data["names"] == {"org": ORG_NAME, "project": PROJ_NAME}
     assert data["token"] == {"found": True, "source": "OMNARA_TOKEN"}
-    assert data["manifests"] == [] and data["problems"] == []
+    assert data["manifests"] == [] and data["problems"] == [] and data["warnings"] == []
+    assert env.fake.writes == []
+
+
+def test_status_offline_makes_no_network_call(env):
+    code, out, err = env.prj("status", "--offline")
+    assert code == 0, out + err
+    assert TOKEN not in out + err
+    assert f"org {ORG}  project {PROJ}  store {STORE}" in out
+    assert "warning" not in out
+
+    code, out, _ = env.prj("status", "--offline", "--json")
+    data = json.loads(out)
+    assert code == 0
+    assert data["names"] == {"org": None, "project": None} and data["warnings"] == []
     assert env.fake.requests == []
+
+
+def test_status_without_a_token_or_destination_makes_no_network_call(env, monkeypatch):
+    monkeypatch.delenv("OMNARA_TOKEN")
+    assert env.prj("status")[0] == 1
+    monkeypatch.setenv("OMNARA_TOKEN", TOKEN)
+    del env.properties["omnara.store"]
+    code, out, _ = env.prj("status", "--json")
+    assert code == 1 and "names" not in json.loads(out)
+    assert env.fake.requests == []
+
+
+def _lookup(env, *flags):
+    code, out, err = env.prj("status", *flags)
+    assert TOKEN not in out + err
+    code_json, out_json, _ = env.prj("status", "--json", *flags)
+    return code, out, code_json, json.loads(out_json)
+
+
+def test_a_failed_name_lookup_is_a_warning_and_not_retried(env):
+    env.fake.faults.append(lambda r: httpx.Response(503, json={"error": "down", "code": "unavailable"}))
+    code, out, code_json, data = _lookup(env)
+    assert code == code_json == 0  # the exit code does not depend on the network
+    assert f"org {ORG}  project {PROJ}  store {STORE}" in out
+    assert "warning:     could not look up the organization name: GET failed: HTTP 503" in out
+    assert "warning:     could not look up the project name: GET failed: HTTP 503" in out
+    assert data["names"] == {"org": None, "project": None} and len(data["warnings"]) == 2
+    assert data["problems"] == [] and data["ok"]
+    assert len(env.fake.requests) == 4 and env.sleeps == []  # one attempt per lookup, per run
+
+
+def test_a_transport_failure_is_a_warning(env):
+    def unreachable(request):
+        raise httpx.ConnectError("no route to host")
+
+    env.fake.faults.append(unreachable)
+    code, out, _, data = _lookup(env)
+    assert code == 0
+    assert "could not look up the organization name: GET failed: ConnectError" in out
+    assert data["names"] == {"org": None, "project": None}
+
+
+def test_an_unknown_project_and_an_unseen_org_are_warnings(env):
+    env.fake.orgs.pop(0)
+    env.fake.projects.clear()
+    code, out, _, data = _lookup(env)
+    assert code == 0
+    assert f"organization {ORG} is not visible to this token" in out
+    assert "could not look up the project name: GET failed: HTTP 404" in out
+    assert data["names"] == {"org": None, "project": None}
+
+
+def test_only_the_matching_org_name_is_used(env):
+    env.fake.orgs.reverse()
+    _, out, _, data = _lookup(env)
+    assert data["names"]["org"] == ORG_NAME and "Decoy" not in out
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "",
+        " padded",
+        "x" * 65,
+        "red\x1b[31m",
+        "two\nlines",
+        "bell\x07",
+        "rtl\u202eoverride",
+        "ls\u2028",
+        7,
+        None,
+    ],
+)
+def test_a_malformed_name_is_never_printed(env, name):
+    env.fake.orgs[0]["name"] = name
+    env.fake.projects[ORG, PROJ]["name"] = name
+    code, out, _, data = _lookup(env)
+    assert code == 0
+    assert "API returned a malformed organization name" in out
+    assert "API returned a malformed project name" in out
+    assert data["names"] == {"org": None, "project": None}
+    if isinstance(name, str) and name:
+        assert name not in out
+
+
+def test_a_name_carrying_the_token_is_never_printed(env):
+    env.fake.orgs[0]["name"] = f"Acme {TOKEN}"
+    code, out, _, data = _lookup(env)
+    assert code == 0 and data["names"]["org"] is None and data["names"]["project"] == PROJ_NAME
+    assert "malformed organization name" in out
+
+
+def test_a_project_answer_for_another_id_is_refused(env):
+    env.fake.projects[ORG, PROJ]["id"] = "proj_" + "c" * 26
+    _, out, _, data = _lookup(env)
+    assert data["names"]["project"] is None and "different project" in out
+
+
+def test_names_may_hold_spaces_punctuation_and_unicode(env):
+    env.fake.orgs[0]["name"] = "Planter Box, Inc."
+    env.fake.projects[ORG, PROJ]["name"] = "Prune Jüice ✓"
+    _, out, _, data = _lookup(env)
+    assert f"org Planter Box, Inc. ({ORG})  project Prune Jüice ✓ ({PROJ})" in out
+    assert data["names"] == {"org": "Planter Box, Inc.", "project": "Prune Jüice ✓"}
 
 
 def test_status_reports_the_manifest_after_a_sync(env):
@@ -188,7 +313,7 @@ def test_project_scope_uses_the_project_properties_and_omnara_project_flag(env):
 @pytest.mark.parametrize(
     "action, flag",
     [("sync", f) for f in ("--writ", "--forc", "--prun", "--include-ra", "--create-sto", "--jso")]
-    + [("status", "--jso"), ("status", "--sto")],
+    + [("status", "--jso"), ("status", "--sto"), ("status", "--offlin")],
 )
 def test_abbreviated_flags_are_rejected_without_any_http_call(env, action, flag):
     with pytest.raises(SystemExit) as exc:

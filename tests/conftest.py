@@ -16,12 +16,15 @@ from prunejuice_omnara import commands, sync
 ORG, PROJ, STORE = "org_" + "a" * 26, "proj_" + "b" * 26, "team-wiki"
 TOKEN = "omn_SECRET-TOKEN-do-not-print"
 PREFIX = f"/v1/orgs/{ORG}/projects/{PROJ}/memory-stores"
+ORG_NAME, PROJ_NAME = "Acme Corp", "Team Wiki"
 WHEN = "2026-01-01T00:00:00Z"
 DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 NAME_RE = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
 
 # (route, method) -> (required query params, optional query params)
 ROUTES = {
+    ("orgs", "GET"): (set(), set()),
+    ("project", "GET"): (set(), set()),
     ("stores", "GET"): (set(), {"limit", "name", "cursor"}),
     ("stores", "POST"): (set(), set()),
     ("files", "GET"): (set(), {"path", "limit", "cursor"}),
@@ -51,6 +54,18 @@ def store_record(store_id, name, access, description=""):
     }
 
 
+def project_record(project_id, name):
+    access = {"can_read": True, "can_manage": True, "can_manage_access": False, "can_operate": True}
+    return {
+        "id": project_id,
+        "org_id": ORG,
+        "name": name,
+        "created_at": WHEN,
+        "updated_at": WHEN,
+        "access": access,
+    }
+
+
 class FakeStore:
     """In-memory Memory API, strict about the contract. Paginates two entries per page.
 
@@ -65,6 +80,11 @@ class FakeStore:
         self.faults = []  # callables(request) -> Response | None; may raise
         self._ids = itertools.product("cdefgh", repeat=2)
         self.add_store(STORE)
+        self.orgs = [  # GET /orgs: ordered by name, one decoy the token also sees
+            {"id": ORG, "name": ORG_NAME, "role": "owner", "created_at": WHEN},
+            {"id": "org_" + "z" * 26, "name": "Decoy", "role": "member", "created_at": WHEN},
+        ]
+        self.projects = {(ORG, PROJ): project_record(PROJ, PROJ_NAME)}
 
     def add_store(self, name, access="read", description=""):
         store_id = "mst_" + "".join(next(self._ids)).rjust(26, "a")
@@ -91,9 +111,14 @@ class FakeStore:
         url, params = request.url, request.url.params
         self.check((url.scheme, url.host) == ("https", "api.omnara.com"), request, "wrong server")
         self.check(request.headers.get("Authorization") == f"Bearer {TOKEN}", request, "bad auth")
-        match = re.fullmatch(re.escape(PREFIX) + r"(?:/([^/]+)/(files|file))?", url.path)
-        self.check(match, request, "unknown route")
-        store_id, route = match[1], match[2] or "stores"
+        if url.path == "/v1/orgs":
+            store_id, route = None, "orgs"
+        elif re.fullmatch(r"/v1/orgs/org_[a-z2-7]{26}/projects/proj_[a-z2-7]{26}", url.path):
+            store_id, route = None, "project"
+        else:
+            match = re.fullmatch(re.escape(PREFIX) + r"(?:/([^/]+)/(files|file))?", url.path)
+            self.check(match, request, "unknown route")
+            store_id, route = match[1], match[2] or "stores"
         self.check((route, request.method) in ROUTES, request, "method not allowed")
         if store_id is not None:
             self.check(store_id in {s["id"] for s in self.stores.values()}, request, "unknown store id")
@@ -140,6 +165,13 @@ class FakeStore:
     def handle(self, request):
         route, store_id = self.route(request)
         params = request.url.params
+        if route == "orgs":
+            return httpx.Response(200, json={"data": self.orgs})
+        if route == "project":
+            org, project = request.url.path.split("/")[3::2]  # /v1/orgs/<org>/projects/<project>
+            if (org, project) not in self.projects:
+                return error(404, "not_found")
+            return httpx.Response(200, json=self.projects[org, project])
         if route == "stores":
             if request.method == "POST":
                 body = json.loads(request.content)

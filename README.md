@@ -36,7 +36,8 @@ are all given (the old standalone tool returned 2 there). Flags must be spelled 
 such as `--writ` are rejected with exit 2.
 
 ```bash
-prj omnara status                              # offline: destination, token source, manifests
+prj omnara status                              # destination (with org/project names), token, manifests
+prj omnara status --offline                    # the same without any network call
 prj omnara sync                                # dry run: show the plan
 prj omnara sync --create-store --write         # first sync
 prj omnara sync --write                        # later syncs
@@ -47,10 +48,21 @@ prj omnara sync --team planterbox --json
 Before writing, `wiki lint` must report no errors (these include secret-shaped and deny-list content).
 There is no bypass.
 
-`prj omnara status` makes no network call and writes nothing. It shows the resolved wiki and destination,
-the API base, *where* the token comes from (`OMNARA_TOKEN` or the config file; never its value), and the
-manifests recorded for the wiki (path, store id, file count) or that there are none. Exit 0 when a sync could
-start, 1 when something is missing (`--json` for a machine-readable form).
+`prj omnara status` writes nothing. It shows the resolved wiki and destination, the API base, *where* the
+token comes from (`OMNARA_TOKEN` or the config file; never its value), and the manifests recorded for the
+wiki (path, store id, file count) or that there are none. Exit 0 when a sync could start, 1 when something is
+missing (`--json` for a machine-readable form, with the names under `names`).
+
+The destination line shows the org and project display names next to their ids:
+
+```
+destination: org PlanterBox (org_sdq3...)  project prunejuice (proj_agq5...)  store planterbox-wiki
+```
+
+Getting them takes two read-only requests (`GET /orgs` and `GET /orgs/<org>/projects/<project>`), one
+attempt each, made only when the token and destination are known. `--offline` skips them and shows the ids
+alone. A lookup that fails (network, auth, an unknown project, an org the token cannot see, a name that is
+not safe to print) is a `warning:` line and leaves the name out. It never changes the exit code.
 
 ### `sync` flags
 

@@ -71,7 +71,11 @@ def _action(registry, name: str, help: str) -> None:
 @hookimpl
 def register_commands(registry):
     _action(registry, "sync", "mirror the wiki into an Omnara Memory store (dry run unless --write)")
-    _action(registry, "status", "offline status: resolved destination, token source, manifests")
+    _action(
+        registry,
+        "status",
+        "status: resolved destination (with org and project names), token source, manifests",
+    )
 
 
 @hookimpl
