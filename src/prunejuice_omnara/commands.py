@@ -74,10 +74,13 @@ def run_sync(ns, ctx) -> int:
 
 def configure_status(sp) -> None:
     _destination_args(sp)
+    sp.add_argument(
+        "--offline", action="store_true", help="make no network call: skip the org and project name lookup"
+    )
 
 
 def run_status(ns, ctx) -> int:
-    result = status.build(ns, ctx)
+    result = status.build(ns, ctx, transport=TRANSPORT)
     if ns.json:
         print(json.dumps(result, indent=2, sort_keys=True))
     else:

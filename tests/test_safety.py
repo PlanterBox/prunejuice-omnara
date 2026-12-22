@@ -431,5 +431,5 @@ def test_a_short_token_is_refused_as_malformed(env, monkeypatch, short):
 def test_a_token_of_20_characters_is_accepted(env, monkeypatch):
     monkeypatch.setenv("OMNARA_TOKEN", "a" * 20)
     env.fake.requests.clear()
-    code, out, err = env.prj("status")
+    code, out, err = env.prj("status", "--offline")  # the fake only accepts TOKEN
     assert code == 0

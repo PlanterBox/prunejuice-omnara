@@ -9,6 +9,7 @@ import json
 import os
 import re
 import time
+import unicodedata
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -70,16 +71,50 @@ def _retry_after(response: httpx.Response) -> float | None:
         return None
 
 
+def _unprintable(char: str) -> bool:
+    category = unicodedata.category(char)
+    return category[0] == "C" or category in ("Zl", "Zp")
+
+
+def check_name(value: object, token: str, what: str) -> str:
+    """A server-chosen display name (Omnara's ResourceName) that is safe to print: 1-64 characters, no
+    surrounding whitespace, no control, format or separator characters (no terminal escapes, no line
+    breaks), and never the token. ApiError otherwise."""
+    ok = (
+        isinstance(value, str)
+        and 0 < len(value) <= 64
+        and value == value.strip()
+        and not any(_unprintable(c) for c in value)
+        and not (token and token in value)
+    )
+    if not ok:
+        raise ApiError(f"API returned a malformed {what} name")
+    return value
+
+
 class Client:
-    def __init__(self, base: str, token: str, org: str, project: str, *, transport=None, sleep=time.sleep):
+    def __init__(
+        self,
+        base: str,
+        token: str,
+        org: str,
+        project: str,
+        *,
+        transport=None,
+        sleep=time.sleep,
+        attempts: int = ATTEMPTS,
+        timeout: float = 30.0,
+    ):
         base = check_base(base)
         self._token = token
         self._sleep = sleep
+        self._attempts = attempts
+        self._base, self._org, self._project = base, org, project
         self._root = f"{base}/orgs/{org}/projects/{project}/memory-stores"
         self._http = httpx.Client(
             headers={"Authorization": f"Bearer {token}", "User-Agent": f"prunejuice-omnara/{__version__}"},
             follow_redirects=False,
-            timeout=30.0,
+            timeout=timeout,
             transport=transport,
             # An environment proxy must never carry a plain-http loopback request (and its token) away.
             trust_env=not is_loopback(urlsplit(base).hostname or ""),
@@ -90,8 +125,8 @@ class Client:
 
     def _send(self, method: str, url: str, **kwargs) -> tuple[httpx.Response, bool]:
         """Send with retries on 424, 429, 5xx and transport errors. Returns (2xx response, retried)."""
-        for attempt in range(ATTEMPTS):
-            last = attempt == ATTEMPTS - 1
+        for attempt in range(self._attempts):
+            last = attempt == self._attempts - 1
             delay = 0.5 * 2**attempt
             try:
                 response = self._http.request(method, url, **kwargs)
@@ -154,6 +189,24 @@ class Client:
             if cursor in seen:
                 raise ApiError("pagination cursor repeated")
             seen.add(cursor)
+
+    def org_name(self) -> str | None:
+        """Display name of the destination organization, or None if this token does not see it. `GET /orgs`
+        is the one read that works for personal and org API keys alike, and it is not paginated."""
+        body = self._json(self._send("GET", f"{self._base}/orgs")[0])
+        if not isinstance(body, dict) or not isinstance(body.get("data"), list):
+            raise ApiError("unexpected organization list")
+        for org in body["data"]:
+            if isinstance(org, dict) and org.get("id") == self._org:
+                return check_name(org.get("name"), self._token, "organization")
+        return None
+
+    def project_name(self) -> str:
+        """Display name of the destination project."""
+        body = self._json(self._send("GET", f"{self._base}/orgs/{self._org}/projects/{self._project}")[0])
+        if not isinstance(body, dict) or body.get("id") != self._project:
+            raise ApiError("API returned a different project")
+        return check_name(body.get("name"), self._token, "project")
 
     def find_store(self, name: str) -> dict | None:
         for store in self._pages(self._root, {"name": name}):
